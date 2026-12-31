@@ -1,6 +1,13 @@
 // Wisdom Shaders V3 (Build 3300) by bobcao3, ported to Horizon's shader API (WGSL).
 // Licensed under the Apache License 2.0 (LICENSE.txt). Modified: translated from GLSL,
-// restructured into Horizon's stages; see README.md for the full list of changes.
+// restructured into Horizon's stages, moved to shader API 0.2 and made compatible with
+// the Omega mod; see README.md for the full list of changes.
+//
+// API 0.2 colours are linear light. Wisdom's look was built in display space with its
+// own HDR lighting and tonemap, so this pack converts at its borders, as Daybreak
+// does: stage inputs are encoded to display values where Wisdom expects them, and
+// stage results are decoded back to linear light on the way out. The HDR lighting
+// in between is unchanged.
 //
 // Shared by every stage: Wisdom's time-of-day colours (calcCommons), its noise, the
 // atmosphere and 2D clouds, the exposure and the AgX / ACES tonemap.
@@ -10,6 +17,8 @@ override agx_tonemap: bool = true;
 // Horizon port option: how much the moonlight and the night's ambient light are raised over
 // Wisdom's own (1), which many found too dark to play in.
 override night_brightness: f32 = 3.0;
+// Follow the Omega mod (below) when it is installed.
+override omega_compat: bool = true;
 
 const PI: f32 = 3.14159265;
 const TAU: f32 = 6.2831853;
@@ -17,6 +26,9 @@ const TAU: f32 = 6.2831853;
 // [[materials]] ids from horizon-shaders.toml.
 const MAT_LEAVES: u32 = 1u;
 const MAT_PLANT: u32 = 2u;
+const MAT_TALL_LOWER: u32 = 3u;
+const MAT_TALL_UPPER: u32 = 4u;
+const MAT_VINE: u32 = 5u;
 
 const SKY_RGB: vec3<f32> = vec3<f32>(0.1502, 0.4056, 1.0);
 const EXPOSURE: f32 = 1.4;
@@ -30,7 +42,7 @@ struct Commons {
 }
 
 fn luma(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return dot(c, frame.luminance);
 }
 
 fn luminance(c: vec3<f32>) -> f32 {
@@ -47,6 +59,85 @@ fn to_linear(c: vec3<f32>) -> vec3<f32> {
 
 fn to_display(c: vec3<f32>) -> vec3<f32> {
     return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+}
+
+// --- Omega mod compatibility ---------------------------------------------------
+//
+// Omega (github.com/rizzonicola/omega) is a native mod whose gamma boost writes
+// the renderer's gamma. A shader pack never sees that value: `frame.brightness`
+// is the Brightness option, and a pack that lights terrain itself ignores the
+// vanilla lightmap the boost acts on, so without this the boost would brighten
+// only what Horizon draws with vanilla's light. Omega therefore publishes its
+// state each frame in `frame.mods[0]` (the native-mod shader-params channel):
+// x the gamma level as a factor (1.0 to 15.0, 0 while off), y 1 at maximum
+// (uniform light), z a NoFog bitmask (1 NoFog on, 2 its fluids option on), w a
+// magic number that says the slot is Omega's and not another mod's. Omega only
+// claims the slot while the boost or NoFog is active, and only when it is empty
+// or already Omega's, so it does not overwrite another native mod's values.
+const OMEGA_MAGIC: f32 = 7913.0;
+
+// Omega's state for one stage invocation, derived once from the slot: how
+// far the boost has come (`amount`, 0 where Omega's factor equals the
+// player's own Brightness option and 1 at 1500%, on a log scale so the
+// middle levels lift the scene the way vanilla's gamma extrapolation does),
+// the plain brightness multiplier for things with no albedo of their own
+// (rain streaks; about 1.7 at 300% with Brightness at 1), how far toward
+// uniform own-colour light it has come (Omega is only truly uniform at
+// maximum, its y flag, and the graduated levels keep their torch and shadow
+// contrast, so the blend stays small until the top levels and reaches
+// exactly 1 only when Omega says uniform), and the NoFog flags. Anchoring
+// `amount` on `frame.brightness` matters: Omega writes its factor over the
+// Brightness option, so at 100% with Brightness at 0.5 the vanilla lightmap
+// already brightens and this pack must lift too, or toggling Omega would
+// move only what Horizon draws with vanilla's light.
+struct Omega {
+    amount: f32,
+    mul: f32,
+    uniform_blend: f32,
+    nofog: bool,
+    fluids: bool,
+}
+
+fn omega() -> Omega {
+    var o = Omega(0.0, 1.0, 0.0, false, false);
+    if !omega_compat {
+        return o;
+    }
+    let m = frame.mods[0];
+    if abs(m.w - OMEGA_MAGIC) > 0.5 {
+        return o;
+    }
+    let flags = i32(m.z);
+    o.nofog = (flags & 1) != 0;
+    o.fluids = (flags & 2) != 0;
+    // `!(factor >= 1.0)` also rejects a NaN factor from a spoofed slot, so
+    // hostile values in the shared channel cannot propagate NaN colours.
+    if !(m.x >= 1.0) {
+        return o;
+    }
+    let base = clamp(frame.brightness, 0.05, 1.0);
+    o.amount = clamp(log(min(m.x, 15.0) / base) / log(15.0 / base), 0.0, 1.0);
+    if o.amount > 0.0 {
+        o.mul = 1.0 + (pow(15.0, o.amount) - 1.0) * 0.35;
+    }
+    o.uniform_blend = select(smoothstep(0.75, 0.98, o.amount) * 0.75, 1.0, m.y > 0.5);
+    return o;
+}
+
+// Wisdom's HDR colour under Omega's boost. Below maximum the scene is lifted
+// and its shading kept, like vanilla's graduated gamma; toward maximum it
+// blends to the surface's own colour at a fixed brightness, so at 1500% every
+// block is uniformly lit and torches, lanterns and shadows no longer contrast
+// with the boost, as Omega's uniform lightmap does without a pack. `albedo` is
+// the surface's linear albedo, `exposure` this frame's exposure, so the
+// uniform colour survives the tonemap as the glowing blocks' own colour does.
+fn omega_lift(hdr: vec3<f32>, albedo: vec3<f32>, exposure: f32, o: Omega) -> vec3<f32> {
+    if o.amount <= 0.0 {
+        return hdr;
+    }
+    let lifted = hdr * o.mul;
+    let uniform = albedo * (1.6 / max(exposure, 0.01));
+    return mix(lifted, uniform, o.uniform_blend);
 }
 
 fn in_overworld() -> bool {

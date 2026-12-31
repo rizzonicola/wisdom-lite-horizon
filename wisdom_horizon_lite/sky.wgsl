@@ -22,7 +22,9 @@ fn sky(input: SkyInput) -> vec4<f32> {
 
     var out = tonemap(max(sky, vec3<f32>(0.0)) * get_exposure(c));
     // Blindness, darkness and being under water or in lava keep vanilla's colour.
+    // `input.color` is linear light in API 0.2; the tonemapped sky is display
+    // values, so vanilla's colour is encoded to meet it and the result decoded.
     let vanilla = max(max(frame.blindness, frame.darkness), max(frame.in_water, frame.in_lava));
-    out = mix(out, input.color.rgb, vanilla);
-    return vec4<f32>(out, input.color.a);
+    out = mix(out, to_display(input.color.rgb), vanilla);
+    return vec4<f32>(to_linear(out), input.color.a);
 }

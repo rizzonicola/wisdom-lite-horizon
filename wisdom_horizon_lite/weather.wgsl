@@ -6,10 +6,13 @@ fn weather(input: WeatherInput) -> vec4<f32> {
     let light = c.ambient * 0.4 * (-1.333 / (3.0 * pow(input.light.y, 3.0) + 1.0) + 1.333) * 2.0
         + c.sun * 0.15 * input.light.y
         + torch * max(0.0, exp(-(1.0 - input.light.x) * 5.0) - exp(-5.0));
-    var lit = tonemap(to_linear(input.color.rgb) * light * get_exposure(c) * 2.0);
+    // Omega's boost lifts the streaks with the scene; without it the multiplier is 1.
+    var lit = tonemap(input.color.rgb * light * get_exposure(c) * 2.0 * omega().mul);
     // Never darker than a faint grey streak, and fainter the darker it is, so rain at night
-    // doesn't cover the screen in dark lines (Horizon port change).
-    lit = max(lit, input.color.rgb * 0.18);
+    // doesn't cover the screen in dark lines (Horizon port change). `input.color`
+    // is linear light in API 0.2, so its display value is the floor here and the
+    // result is decoded back to linear light.
+    lit = max(lit, to_display(input.color.rgb) * 0.18);
     let visibility = mix(0.25, 1.0, smoothstep(0.05, 0.35, luma(lit)));
-    return vec4<f32>(lit, input.color.a * select(0.5, 0.8, input.snow) * visibility);
+    return vec4<f32>(to_linear(lit), input.color.a * select(0.5, 0.8, input.snow) * visibility);
 }
