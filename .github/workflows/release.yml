@@ -1,0 +1,78 @@
+name: Release
+
+# Manual releases only: when a v* tag is pushed, check the Lite pack
+# with the official Horizon shader tool, pack it as a .hshader and
+# attach it plus SHA256SUMS.txt to the release. Shader packs are not
+# pinned to a Horizon build like native mods: the manifest names the
+# shader API line (api = "0.2"), so no auto-update workflow is needed.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  # Horizon commit the official horizon-shader tool is built from.
+  # Bump only when the shader API line changes.
+  HORIZON_COMMIT: fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The tag must match the version in the pack manifest, so a
+      # release can never ship a pack that calls itself something else.
+      - name: Read the pack version and check it against the tag
+        id: pack
+        run: |
+          version=$(grep -m1 '^version = ' wisdom_horizon_lite/horizon-shaders.toml | cut -d'"' -f2)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match pack version $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # The runner VM is fresh every run, so the compiled Horizon tool
+      # is kept in the Actions cache and restored instead of rebuilt.
+      - name: Restore horizon-shader from cache
+        id: tool-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/horizon-shader
+          key: horizon-shader-tool-${{ env.HORIZON_COMMIT }}-${{ runner.os }}
+
+      # The official Horizon shader tool at the pinned commit. Shallow
+      # fetch: the full Horizon history is huge. Skipped on cache hit.
+      - name: Install horizon-shader
+        if: steps.tool-cache.outputs.cache-hit != 'true'
+        run: |
+          git init -q /tmp/horizon
+          git -C /tmp/horizon remote add origin https://github.com/horizon-rust/horizon
+          git -C /tmp/horizon fetch -q --depth 1 origin "$HORIZON_COMMIT"
+          git -C /tmp/horizon checkout -q FETCH_HEAD
+          cargo install --path /tmp/horizon/crates/horizon-shader-api --bin horizon-shader --locked
+
+      - name: Check the pack
+        run: horizon-shader check wisdom_horizon_lite
+
+      - name: Pack the .hshader
+        run: |
+          horizon-shader pack wisdom_horizon_lite \
+            --out "wisdom_horizon_lite-${{ steps.pack.outputs.version }}.hshader"
+
+      - name: Checksums
+        run: sha256sum "wisdom_horizon_lite-${{ steps.pack.outputs.version }}.hshader" > SHA256SUMS.txt
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" \
+            "wisdom_horizon_lite-${{ steps.pack.outputs.version }}.hshader" SHA256SUMS.txt --clobber \
+            || gh release create "$GITHUB_REF_NAME" \
+                 "wisdom_horizon_lite-${{ steps.pack.outputs.version }}.hshader" SHA256SUMS.txt \
+                 --title "Wisdom Lite $GITHUB_REF_NAME" --generate-notes
